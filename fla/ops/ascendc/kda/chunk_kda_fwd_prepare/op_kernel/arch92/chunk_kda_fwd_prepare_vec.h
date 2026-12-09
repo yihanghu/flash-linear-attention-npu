@@ -160,6 +160,19 @@ __simd_vf__ inline void StageV0Vf(
     Duplicate(carryLow, 0.0F, mask);
     Duplicate(carryHigh, 0.0F, mask);
 
+    // 常量 1 在行循环内只作除法/广播的分子，提前一次装载即可。
+    RegTensor<float> oneAll;
+    RegTensor<float> oneScalar;
+    if constexpr (CompilePolicy::gateMode != GateMode::PrecomputedStep &&
+                  (CompilePolicy::safeGate ||
+                   CompilePolicy::gateMode == GateMode::SafeSigmoid)) {
+        Duplicate(oneAll, 1.0F, mask);
+    }
+    if constexpr (CompilePolicy::normMode == QkNormMode::L2 ||
+                  CompilePolicy::outputMode != OutputMode::None) {
+        Duplicate(oneScalar, 1.0F, scalarMask);
+    }
+
     // dt_bias 和 A_log 都是 head 常量，在行循环前只判断和读取一次。
     if constexpr (CompilePolicy::gateMode != GateMode::PrecomputedStep) {
         if (hasDtBias) {
@@ -210,10 +223,8 @@ __simd_vf__ inline void StageV0Vf(
             Adds(kSumLow, kSumLow, epsilon, scalarMask);
             Sqrt(qSumLow, qSumLow, scalarMask);
             Sqrt(kSumLow, kSumLow, scalarMask);
-            RegTensor<float> one;
-            Duplicate(one, 1.0F, scalarMask);
-            Div(qSumLow, one, qSumLow, scalarMask);
-            Div(kSumLow, one, kSumLow, scalarMask);
+            Div(qSumLow, oneScalar, qSumLow, scalarMask);
+            Div(kSumLow, oneScalar, kSumLow, scalarMask);
             if constexpr (CompilePolicy::outputMode != OutputMode::None) {
                 DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
                     qRstd + row, qSumLow, scalarMask);
@@ -233,12 +244,10 @@ __simd_vf__ inline void StageV0Vf(
         } else {
             // Identity 模式仅在需要反向保存量时产生公开的 rstd=1。
             if constexpr (CompilePolicy::outputMode != OutputMode::None) {
-                RegTensor<float> one;
-                Duplicate(one, 1.0F, scalarMask);
                 DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
-                    qRstd + row, one, scalarMask);
+                    qRstd + row, oneScalar, scalarMask);
                 DataCopy<float, StoreDist::DIST_FIRST_ELEMENT_B32>(
-                    kRstd + row, one, scalarMask);
+                    kRstd + row, oneScalar, scalarMask);
             }
         }
         Store128FromFp32(q + row * Shape::kHeadDim, qLow, qHigh);
@@ -252,8 +261,6 @@ __simd_vf__ inline void StageV0Vf(
             Add(gateHigh, gateHigh, biasHigh, mask);
             if constexpr (CompilePolicy::safeGate ||
                           CompilePolicy::gateMode == GateMode::SafeSigmoid) {
-                RegTensor<float> one;
-                Duplicate(one, 1.0F, mask);
                 Mul(gateLow, gateLow, a, mask);
                 Mul(gateHigh, gateHigh, a, mask);
                 Muls(gateLow, gateLow, -1.0F, mask);
@@ -262,8 +269,8 @@ __simd_vf__ inline void StageV0Vf(
                 Exp(gateHigh, gateHigh, mask);
                 Adds(gateLow, gateLow, 1.0F, mask);
                 Adds(gateHigh, gateHigh, 1.0F, mask);
-                Div(gateLow, one, gateLow, mask);
-                Div(gateHigh, one, gateHigh, mask);
+                Div(gateLow, oneAll, gateLow, mask);
+                Div(gateHigh, oneAll, gateHigh, mask);
                 Muls(gateLow, gateLow, lowerBound, mask);
                 Muls(gateHigh, gateHigh, lowerBound, mask);
             } else {
@@ -292,16 +299,16 @@ __simd_vf__ inline void StageV0Vf(
                 Adds(residualHigh, sumHigh, -1.0F, mask);
                 Sub(residualLow, softplusLow, residualLow, mask);
                 Sub(residualHigh, softplusHigh, residualHigh, mask);
-                Adds(softplusLow, sumLow, 0.0F, mask);
-                Adds(softplusHigh, sumHigh, 0.0F, mask);
-                Ln(softplusLow, softplusLow, mask);
-                Ln(softplusHigh, softplusHigh, mask);
+                // 先算 r/(1+u)（只依赖 sum），再把 Ln 原地写在 sum 上，
+                // 省掉两份 1+u 拷贝，逐位结果与拷贝路径一致。
                 Div(residualLow, residualLow, sumLow, mask);
                 Div(residualHigh, residualHigh, sumHigh, mask);
-                Add(softplusLow, softplusLow, residualLow, mask);
-                Add(softplusHigh, softplusHigh, residualHigh, mask);
-                Add(gateLow, positiveLow, softplusLow, mask);
-                Add(gateHigh, positiveHigh, softplusHigh, mask);
+                Ln(sumLow, sumLow, mask);
+                Ln(sumHigh, sumHigh, mask);
+                Add(sumLow, sumLow, residualLow, mask);
+                Add(sumHigh, sumHigh, residualHigh, mask);
+                Add(gateLow, positiveLow, sumLow, mask);
+                Add(gateHigh, positiveHigh, sumHigh, mask);
                 Mul(gateLow, gateLow, a, mask);
                 Mul(gateHigh, gateHigh, a, mask);
                 Muls(gateLow, gateLow, -1.0F, mask);
@@ -443,12 +450,14 @@ __simd_callee__ inline void ComputeStageV1KMinusBand(
             kMinus + prefixBase + row * Shape::kHeadDim,
             outLow, outHigh);
     }
-    for (uint16_t row = computeRows; row < prefixRows; ++row) {
+    if (computeRows < prefixRows) {
         RegTensor<float> zero;
         Duplicate(zero, 0.0F, mask);
-        Store128FromFp32(
-            kMinus + prefixBase + row * Shape::kHeadDim,
-            zero, zero);
+        for (uint16_t row = computeRows; row < prefixRows; ++row) {
+            Store128FromFp32(
+                kMinus + prefixBase + row * Shape::kHeadDim,
+                zero, zero);
+        }
     }
 }
 
@@ -498,13 +507,15 @@ __simd_callee__ inline void ComputeStageV1PlusBand(
         Store128FromFp32(qPlus + row * Shape::kHeadDim, qLow, qHigh);
         Store128FromFp32(kPlus + row * Shape::kHeadDim, kLow, kHigh);
     }
-    for (uint16_t bandRow = computeRows;
-         bandRow < Shape::kSubChunkRows; ++bandRow) {
-        const uint16_t row = kBandBegin + bandRow;
+    if (computeRows < Shape::kSubChunkRows) {
         RegTensor<float> zero;
         Duplicate(zero, 0.0F, mask);
-        Store128FromFp32(qPlus + row * Shape::kHeadDim, zero, zero);
-        Store128FromFp32(kPlus + row * Shape::kHeadDim, zero, zero);
+        for (uint16_t bandRow = computeRows;
+             bandRow < Shape::kSubChunkRows; ++bandRow) {
+            const uint16_t row = kBandBegin + bandRow;
+            Store128FromFp32(qPlus + row * Shape::kHeadDim, zero, zero);
+            Store128FromFp32(kPlus + row * Shape::kHeadDim, zero, zero);
+        }
     }
 }
 
@@ -585,18 +596,20 @@ __simd_callee__ inline void UnpackStageV3Band(
                        akkRow, upperColumnMask);
         }
     }
-    for (uint16_t bandRow = validBandRows;
-         bandRow < Shape::kSubChunkRows; ++bandRow) {
-        const uint16_t row = kBandBegin + bandRow;
+    if (validBandRows < Shape::kSubChunkRows) {
         RegTensor<float> zero;
         Duplicate(zero, 0.0F, full);
-        if constexpr (BAND < 2) {
-            StoreAlign(lkk + row * Shape::kChunkRows,
-                       zero, lowerColumnMask);
-        } else {
-            StoreAlign(b + (row - 32) * 32, zero, lowerColumnMask);
-            StoreAlign(lkk + row * Shape::kChunkRows,
-                       zero, upperColumnMask);
+        for (uint16_t bandRow = validBandRows;
+             bandRow < Shape::kSubChunkRows; ++bandRow) {
+            const uint16_t row = kBandBegin + bandRow;
+            if constexpr (BAND < 2) {
+                StoreAlign(lkk + row * Shape::kChunkRows,
+                           zero, lowerColumnMask);
+            } else {
+                StoreAlign(b + (row - 32) * 32, zero, lowerColumnMask);
+                StoreAlign(lkk + row * Shape::kChunkRows,
+                           zero, upperColumnMask);
+            }
         }
     }
 }
@@ -655,6 +668,16 @@ __simd_vf__ inline void StageV3Vf(
     }
     LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
 
+    // row0 的 x0/x1 都是单位行；进入递推前先把 negX1 与 Akk 的四个象限
+    // 落盘，之后每行在递推循环内直接写，省掉三次整块回读。
+    RegTensor<float> negRow0;
+    Muls(negRow0, firstTwoRows, -1.0F, rowMask);
+    StoreAlign(negX1, negRow0, rowMask);
+    Store32FromFp32(akk, firstTwoRows);
+    Store32FromFp32(akk + 32, xZero);
+    Store32FromFp32(akk + 32 * 64, xZero);
+    Store32FromFp32(akk + 32 * 64 + 32, firstTwoRows);
+
     // X0=(I+L00)^-1，X1=(I+L11)^-1。两条递推链按相同 source
     // 交错下发，各自累加顺序不变；每行共同使用一次写后读屏障。
     for (uint16_t row = 1; row < 32; ++row) {
@@ -685,26 +708,16 @@ __simd_vf__ inline void StageV3Vf(
         }
         StoreAlign(x0 + row * 32, result0, rowMask);
         StoreAlign(x1 + row * 32, result1, rowMask);
-        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
-    }
-    for (uint16_t row = 0; row < 32; ++row) {
-        RegTensor<float> x1Row;
-        LoadAlign(x1Row, x1 + row * 32);
-        Muls(x1Row, x1Row, -1.0F, rowMask);
-        StoreAlign(negX1 + row * 32, x1Row, rowMask);
-    }
-    // q00/q11 写入最终 64x64 行主序 Akk；q01/q10 先置零，C5 只补 q10。
-    for (uint16_t row = 0; row < 32; ++row) {
-        RegTensor<float> diagonalRow;
-        LoadAlign(diagonalRow, x0 + row * 32);
-        Store32FromFp32(akk + row * 64, diagonalRow);
+        // 行结果仍在寄存器内，直接写 negX1/Akk，不再整块回读。
+        // q00/q11 写入最终 64x64 行主序 Akk；q01/q10 置零，C5 只补 q10。
+        RegTensor<float> negRow;
+        Muls(negRow, result1, -1.0F, rowMask);
+        StoreAlign(negX1 + row * 32, negRow, rowMask);
+        Store32FromFp32(akk + row * 64, result0);
         Store32FromFp32(akk + row * 64 + 32, xZero);
-    }
-    for (uint16_t row = 0; row < 32; ++row) {
-        RegTensor<float> diagonalRow;
         Store32FromFp32(akk + (row + 32) * 64, xZero);
-        LoadAlign(diagonalRow, x1 + row * 32);
-        Store32FromFp32(akk + (row + 32) * 64 + 32, diagonalRow);
+        Store32FromFp32(akk + (row + 32) * 64 + 32, result1);
+        LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     }
 }
 
@@ -720,6 +733,13 @@ __simd_vf__ inline void StageV6Vf(
     using Domain = ExpDomainTraits<CompilePolicy::useExp2>;
     MaskReg mask = CreateMask<float, MaskPattern::ALL>();
 
+    // gLast 与 row 无关，提到行循环外只装一次；Sub 直接以它为源，
+    // 不再每行把 gLast 搬进 last 寄存器。
+    RegTensor<float> gLastLow;
+    RegTensor<float> gLastHigh;
+    LoadAlign(gLastLow, gLast);
+    LoadAlign(gLastHigh, gLast + 64);
+
     // 第一阶段只生成三个需要 BF16 舍入的中间结果。所有行完成后统一
     // 建立一次 VEC_STORE->VEC_LOAD 依赖，避免原实现每行两次屏障。
     for (uint16_t row = 0; row < validRows; ++row) {
@@ -733,33 +753,29 @@ __simd_vf__ inline void StageV6Vf(
         RegTensor<float> lastHigh;
         LoadAlign<float, LoadDist::DIST_DINTLV_B32>(
             gateLow, gateHigh, g + row * 128);
-        LoadAlign(lastLow, gLast);
-        LoadAlign(lastHigh, gLast + 64);
         Load128AsFp32(qLow, qHigh, qHat + row * 128);
         Load128AsFp32(kLow, kHigh, kHat + row * 128);
 
-        RegTensor<float> posLow;
-        RegTensor<float> posHigh;
         RegTensor<float> kPosLow;
         RegTensor<float> kPosHigh;
-        Adds(posLow, gateLow, 0.0F, mask);
-        Adds(posHigh, gateHigh, 0.0F, mask);
         constexpr float lower =
             Domain::StoredBound(ExpDomain::kV6LowerBase2);
         constexpr float upper =
             Domain::StoredBound(ExpDomain::kV6UpperBase2);
-        ExpPair<CompilePolicy::useExp2>(posLow, posHigh, lower, upper);
-        Mul(qLow, qLow, posLow, mask);
-        Mul(qHigh, qHigh, posHigh, mask);
-        Mul(kPosLow, kLow, posLow, mask);
-        Mul(kPosHigh, kHigh, posHigh, mask);
+        // 先用未改写的 gate 求 gLast-gate，再原地把 gate 夹到 exp 域；
+        // 省掉两份 gate 拷贝，数值路径与拷贝版逐位一致。
+        Sub(lastLow, gLastLow, gateLow, mask);
+        Sub(lastHigh, gLastHigh, gateHigh, mask);
+        ExpPair<CompilePolicy::useExp2>(lastLow, lastHigh, lower, upper);
+        ExpPair<CompilePolicy::useExp2>(gateLow, gateHigh, lower, upper);
+        Mul(qLow, qLow, gateLow, mask);
+        Mul(qHigh, qHigh, gateHigh, mask);
+        Mul(kPosLow, kLow, gateLow, mask);
+        Mul(kPosHigh, kHigh, gateHigh, mask);
         Store128FromFp32(qg + row * 128, qLow, qHigh);
         // 第一次舍入先落到最终 kBetaG 物理区，第二阶段再回读 FP32。
         Store128FromFp32(kBetaG + row * 128, kPosLow, kPosHigh);
 
-        Sub(lastLow, lastLow, gateLow, mask);
-        Sub(lastHigh, lastHigh, gateHigh, mask);
-        ExpPair<CompilePolicy::useExp2>(lastLow, lastHigh, lower, upper);
         Mul(kLow, kLow, lastLow, mask);
         Mul(kHigh, kHigh, lastHigh, mask);
         Store128FromFp32(kg + row * 128, kLow, kHigh);
@@ -880,18 +896,25 @@ public:
             return;
         }
         const uint32_t coreCount = args_.tiling.usedCoreNum;
-        const uint32_t chunkWork = static_cast<uint32_t>(
-            static_cast<uint64_t>(args_.tiling.batch) *
-            args_.tiling.totalChunks);
+        // varlen 的 totalChunks 已是全部序列压平后的 chunk 数，dense 才需要乘 batch。
+        const uint32_t chunkWork = args_.tiling.isVarLen
+            ? args_.tiling.totalChunks
+            : static_cast<uint32_t>(
+                  static_cast<uint64_t>(args_.tiling.batch) *
+                  args_.tiling.totalChunks);
         const uint32_t headsPerQk =
             args_.tiling.valueHeadNum / args_.tiling.qkHeadNum;
         const bool fourHeadGroupPreservesGva =
             headsPerQk != 0 && Shape::kHeadsPerGroup % headsPerQk == 0;
-        const bool balanceDenseTail =
-            !args_.tiling.isVarLen && HeadPartitionCount(args_.tiling) == 1 &&
+        // dense 与 varlen 共用同一套尾部分摊：主体 chunk 按 chunk 均分，
+        // 不足一轮的尾部 chunk 再按 head group 展开摊到全部核。varlen 的
+        // chunk 行数逐 chunk 不同，但每个 chunk 都不超过一个完整 chunk 的
+        // 工作量，展开粒度不变；不摊尾时多出的 1 个 chunk 会整块压在一核上。
+        const bool balanceTail =
+            HeadPartitionCount(args_.tiling) == 1 &&
             fourHeadGroupPreservesGva && chunkWork >= coreCount &&
             chunkWork % coreCount != 0;
-        if (!balanceDenseTail) {
+        if (!balanceTail) {
             const uint32_t total = TotalWorkItems(args_.tiling);
             const uint32_t workBegin = WorkBegin(
                 total, workgroup_, coreCount);

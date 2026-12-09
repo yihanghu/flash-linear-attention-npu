@@ -49,18 +49,25 @@ public:
         }
 
         const uint32_t coreCount = args_.tiling.usedCoreNum;
-        const uint32_t chunkWork = static_cast<uint32_t>(
-            static_cast<uint64_t>(args_.tiling.batch) *
-            args_.tiling.totalChunks);
+        // varlen 的 totalChunks 已是全部序列压平后的 chunk 数，dense 才需要乘 batch。
+        const uint32_t chunkWork = args_.tiling.isVarLen
+            ? args_.tiling.totalChunks
+            : static_cast<uint32_t>(
+                  static_cast<uint64_t>(args_.tiling.batch) *
+                  args_.tiling.totalChunks);
         const uint32_t headsPerQk =
             args_.tiling.valueHeadNum / args_.tiling.qkHeadNum;
         const bool fourHeadGroupPreservesGva =
             headsPerQk != 0 && Shape::kHeadsPerGroup % headsPerQk == 0;
-        const bool balanceDenseTail =
-            !args_.tiling.isVarLen && HeadPartitionCount(args_.tiling) == 1 &&
+        // dense 与 varlen 共用同一套尾部分摊：主体 chunk 按 chunk 均分，
+        // 不足一轮的尾部 chunk 再按 head group 展开摊到全部核。varlen 的
+        // chunk 行数逐 chunk 不同，但每个 chunk 都不超过一个完整 chunk 的
+        // 工作量，展开粒度不变；不摊尾时多出的 1 个 chunk 会整块压在一核上。
+        const bool balanceTail =
+            HeadPartitionCount(args_.tiling) == 1 &&
             fourHeadGroupPreservesGva && chunkWork >= coreCount &&
             chunkWork % coreCount != 0;
-        if (!balanceDenseTail) {
+        if (!balanceTail) {
             const uint32_t total = TotalWorkItems(args_.tiling);
             const uint32_t workBegin = WorkBegin(
                 total, workgroup_, coreCount);
@@ -276,10 +283,12 @@ private:
         uint32_t stackedElements = 0;
         const uint32_t active = CeilDiv(
             chunk.validRows, Shape::kSubChunkRows);
+        // L1 只读，且整段由本 HEAD 独占（l1Mutex 按 localHead 编号），
+        // 把锁提到 s 循环外，一次覆盖全部分块加载。
+        AscendC::Mutex::Lock<PIPE_MTE1>(l1Mutex);
         for (uint32_t s = 0; s < active; ++s) {
             const uint32_t n = Shape::kPrefixRows[s];
 
-            AscendC::Mutex::Lock<PIPE_MTE1>(l1Mutex);
             AscendC::Mutex::Lock<PIPE_MTE1>(operandMutex);
             AscendC::LoadData2DParamsV2 loadQ{};
             loadQ.mStartPosition = s;
@@ -315,7 +324,6 @@ private:
                 kMinusL0,
                 kMinusL1, loadKMinus);
             AscendC::Mutex::Unlock<PIPE_MTE1>(operandMutex);
-            AscendC::Mutex::Unlock<PIPE_MTE1>(l1Mutex);
 
             AscendC::Mutex::Lock<PIPE_M>(operandMutex);
             AscendC::Mutex::Lock<PIPE_M>(l0cMutex);
@@ -353,6 +361,7 @@ private:
 
             stackedElements += 2 * Shape::kSubChunkRows * n;
         }
+        AscendC::Mutex::Unlock<PIPE_MTE1>(l1Mutex);
     }
 
     __aicore__ inline void StageC4(const ChunkRange &chunk,
